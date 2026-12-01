@@ -1,30 +1,30 @@
 import os
 import hmac
 import hashlib
-import time
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Depends, Body
+import asyncio
+from fastapi import FastAPI, Header, HTTPException, Body
 from typing import List, Dict, Optional
 from pydantic import BaseModel
 
 # --- 1. CONFIGURATION & ENVIRONMENT ---
-# این توکن از بخش Variables در Railway خوانده می‌شود
-BOT_TOKEN = os.getenv("BOT_TOKEN") 
-ADMIN_ID = 8163337709
+# مقدار BOT_TOKEN باید حتماً در بخش Variables در Railway ست شده باشد
+BOT_TOKEN = os.getenv("BOT_TOKEN")
 
 if not BOT_TOKEN:
-    raise RuntimeError("❌ Error: BOT_TOKEN not found in Environment Variables!")
+    raise RuntimeError("❌ Error: BOT_TOKEN not found in Environment Variables! Please add it in Railway.")
+
+ADMIN_ID = 8163337709
+PORT = 8080  # طبق درخواست تو روی 8080 ست شد
 
 app = FastAPI(title="DEX Cloud MiniApp Backend")
 
 # --- 2. DATA MODELS & IN-MEMORY STORAGE ---
-# در محیط Railway، اگر از Redis استفاده نکنی، این‌ها با ری‌استارت شدن پاک می‌شوند.
-# برای پروژه‌های بزرگ، حتماً این‌ها را به PostgreSQL یا Redis وصل کن.
 api_keys_pool = {
     "avalai": {"keys": [], "current_index": 0},
     "gapapi": {"keys": [], "current_index": 0}
 }
-user_limits: Dict[int, int] = {}  # {user_id: remaining_requests}
+user_limits: Dict[int, int] = {} 
 admin_settings = {"status": "active"}
 
 class ChatRequest(BaseModel):
@@ -35,21 +35,21 @@ class TokenUpdate(BaseModel):
     provider: str
     keys: List[str]
 
-# --- 3. SECURITY ENGINE (The Gatekeeper) ---
+# --- 3. SECURITY ENGINE ---
 
 async def verify_telegram_user(init_data: str) -> int:
     """
     بررسی امضای دیجیتال تلگرام برای جلوگیری از جعل هویت.
-    این بخش امنیت Mini App تو را تضمین می‌کند.
     """
     try:
-        # پارس کردن داده‌های ارسالی از تلگرام (به صورت ساده شده برای مثال)
-        # در واقع باید از query string یا پارامترها اطلاعات را جدا کنی
-        # اینجا فرض می‌کنیم init_data فرمت استاندارد تلگرام را دارد
-        data_parts = dict(item.split('=') for item in init_data.split('&'))
+        # جدا کردن پارامترها از رشته init_data
+        data_parts = dict(item.split('=') for item in init_data.split('&') if '=' in item)
+        if 'hash' not in data_parts:
+            raise ValueError("No hash found in init_data")
+            
         hash_received = data_parts.pop('hash')
         
-        # مرتب‌سازی کلیدها برای ساخت رشته امضا
+        # ساخت رشته برای تایید امضا
         data_check_string = "\n".join([f"{k}={v}" for k, v in sorted(data_parts.items())])
         
         # محاسبه هش با استفاده از BOT_TOKEN
@@ -59,11 +59,11 @@ async def verify_telegram_user(init_data: str) -> int:
         if expected_hash != hash_received:
             raise HTTPException(status_code=403, detail="❌ Security Violation: Invalid Signature")
         
-        return int(data_parts['id']) # بازگرداندن User ID
+        return int(data_parts['id'])
     except Exception as e:
         raise HTTPException(status_code=403, detail=f"❌ Security Error: {str(e)}")
 
-# --- 4. SMART API GATEWAY (The Rotator) ---
+# --- 4. SMART API GATEWAY ---
 
 class SmartGateway:
     async def get_key(self, provider: str) -> str:
@@ -71,13 +71,9 @@ class SmartGateway:
         if not pool or not pool["keys"]:
             raise HTTPException(status_code=503, detail=f"No keys available for {provider}")
 
-        # تلاش برای گرفتن کلید (حداکثر به تعداد کلیدهای موجود)
         for _ in range(len(pool["keys"])):
             idx = pool["current_index"]
             key = pool["keys"][idx]
-            
-            # اینجا می‌توانی یک تست سریع انجام دهی، اما برای سرعت بالا، 
-            # ما فرض می‌کنیم اگر با خطا مواجه شدیم، در مرحله بعد ایندکس را عوض می‌کنیم.
             pool["current_index"] = (idx + 1) % len(pool["keys"])
             return key
         
@@ -85,47 +81,44 @@ class SmartGateway:
 
 gateway = SmartGateway()
 
-# --- 5. CORE ROUTES (Chat, Image, Manhwa) ---
+# --- 5. CORE ROUTES ---
 
 @app.post("/v1/chat")
 async def chat_endpoint(req: ChatRequest):
     user_id = await verify_telegram_user(req.init_data)
     
-    # Check User Limit
-    if user_limits.get(user_id, 100) <= 0: # پیش‌فرض ۱۰۰ درخواست
-        raise HTTPException(status_code=429, detail="❌ User limit reached! Upgrade your plan.")
+    # مدیریت لیمیت کاربر
+    if user_limits.get(user_id, 100) <= 0:
+        raise HTTPException(status_code=429, detail="❌ User limit reached!")
 
-    # Attempt AI with Avalai first, then GapAPI
     try:
+        # تلاش اول با Avalai
         key = await gateway.get_key("avalai")
-        # در اینجا درخواست httpx به سمت avalai زده می‌شود
-        # response = await httpx.post("https://api.avalai.ir/v1/chat/completions", ...)
+        # در اینجا درخواست واقعی به API ارسال می‌شود (مثال شده)
         user_limits[user_id] -= 1
-        return {"status": "success", "data": "AI Response from Avalai", "usage": user_limits[user_id]}
+        return {"status": "success", "data": f"AI Response from Avalai using {key}", "usage": user_limits[user_id]}
     except:
+        # اگر اولی شکست خورد، سراغ GapAPI می‌رود
         key = await gateway.get_key("gapapi")
-        # response = await httpx.post("https://api.gapapi.com/v1/chat/completions", ...)
         user_limits[user_id] -= 1
-        return {"status": "success", "data": "AI Response from GapAPI", "usage": user_limits[user_id]}
+        return {"status": "success", "data": f"AI Response from GapAPI using {key}", "usage": user_limits[user_id]}
 
 @app.post("/v1/image")
 async def generate_image(req: ChatRequest):
-    # مشابه چت، اما با Endpointهای تولید تصویر
     user_id = await verify_telegram_user(req.init_data)
     return {"status": "success", "image_url": "https://example.com/generated.png"}
 
 @app.get("/v1/manhwa/{chapter_id}")
 async def get_manhwa(chapter_id: str, init_data: str = Header(...)):
-    # بخش مانهوا (سرویس فایل یا لینک تصاویر)
     await verify_telegram_user(init_data)
-    return {"status": "success", "pages": ["url1", "url2"]}
+    return {"status": "success", "pages": ["url_page_1", "url_page_2"]}
 
-# --- 6. ADMIN PANEL (The Control Tower) ---
+# --- 6. ADMIN PANEL ---
 
 @app.get("/admin/dashboard")
 async def admin_dashboard(admin_id: int):
     if admin_id != ADMIN_ID:
-        raise HTTPException(status_code=403, detail="🚫 Access Denied: You are not the boss here!")
+        raise HTTPException(status_code=403, detail="🚫 Access Denied!")
     return {
         "system_status": admin_settings,
         "api_pool_status": api_keys_pool,
@@ -140,9 +133,8 @@ async def set_tokens(admin_id: int, update: TokenUpdate):
     if update.provider in api_keys_pool:
         api_keys_pool[update.provider]["keys"] = update.keys
         api_keys_pool[update.provider]["current_index"] = 0
-        return {"message": f"✅ Successfully updated {update.provider} keys."}
-    else:
-        raise HTTPException(status_code=404, detail="Provider not found")
+        return {"message": f"✅ Updated {update.provider} keys."}
+    raise HTTPException(status_code=404, detail="Provider not found")
 
 @app.post("/admin/set-user-limit")
 async def set_user_limit(admin_id: int, user_id: int, limit: int):
@@ -152,9 +144,9 @@ async def set_user_limit(admin_id: int, user_id: int, limit: int):
     return {"message": f"✅ User {user_id} limit set to {limit}"}
 
 # --- 7. RUN SERVER ---
+
 if __name__ == "__main__":
     import uvicorn
-    # Railway معمولاً روی پورت 8080 یا پورت تعیین شده در ENV کار می‌کند
-    port = int(os.getenv("PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
-      
+    print(f"🚀 DEX Cloud Server starting on port {PORT}...")
+    uvicorn.run(app, host="0.0.0.0", port=PORT)
+    
