@@ -1,5 +1,0 @@
-fastapi
-uvicorn
-httpx
-psycopg2-binary
-python-telegram-bot==21.11
