@@ -1,152 +1,193 @@
 import os
 import hmac
 import hashlib
-import httpx
+import time
+import json
+import sqlite3
 import asyncio
-from fastapi import FastAPI, Header, HTTPException, Body
 from typing import List, Dict, Optional
-from pydantic import BaseModel
+from fastapi import FastAPI, Request, HTTPException, Depends
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from telegram.ext import Application, CommandHandler, ContextTypes
 
-# --- 1. CONFIGURATION & ENVIRONMENT ---
-# مقدار BOT_TOKEN باید حتماً در بخش Variables در Railway ست شده باشد
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-
-if not BOT_TOKEN:
-    raise RuntimeError("❌ Error: BOT_TOKEN not found in Environment Variables! Please add it in Railway.")
-
+# --- CONFIGURATION ---
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
 ADMIN_ID = 8163337709
-PORT = 8080  # طبق درخواست تو روی 8080 ست شد
+DATABASE = "bot_data.db"
 
-app = FastAPI(title="DEX Cloud MiniApp Backend")
+# --- DATABASE SETUP ---
+def init_db():
+    conn = sqlite3.connect(DATABASE)
+    cur = conn.cursor()
+    cur.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, api_keys TEXT, limits TEXT)")
+    cur.execute("CREATE TABLE IF NOT EXISTS chats (user_id INTEGER, role TEXT, content TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)")
+    cur.execute("CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT)")
+    conn.commit()
+    conn.close()
 
-# --- 2. DATA MODELS & IN-MEMORY STORAGE ---
-api_keys_pool = {
-    "avalai": {"keys": [], "current_index": 0},
-    "gapapi": {"keys": [], "current_index": 0}
-}
-user_limits: Dict[int, int] = {} 
-admin_settings = {"status": "active"}
+init_db()
 
-class ChatRequest(BaseModel):
-    prompt: str
-    init_data: str
-
-class TokenUpdate(BaseModel):
-    provider: str
-    keys: List[str]
-
-# --- 3. SECURITY ENGINE ---
-
-async def verify_telegram_user(init_data: str) -> int:
-    """
-    بررسی امضای دیجیتال تلگرام برای جلوگیری از جعل هویت.
-    """
+# --- SECURITY: TELEGRAM INITDATA VALIDATION ---
+def verify_telegram_data(init_data: str) -> bool:
     try:
-        # جدا کردن پارامترها از رشته init_data
-        data_parts = dict(item.split('=') for item in init_data.split('&') if '=' in item)
-        if 'hash' not in data_parts:
-            raise ValueError("No hash found in init_data")
-            
-        hash_received = data_parts.pop('hash')
+        query_id = None
+        params = {}
+        for pair in init_data.split('\n'):
+            k, v = pair.split('=')
+            if k == 'hash':
+                query_id = v
+            else:
+                params[k] = v
         
-        # ساخت رشته برای تایید امضا
-        data_check_string = "\n".join([f"{k}={v}" for k, v in sorted(data_parts.items())])
+        if not query_id: return False
         
-        # محاسبه هش با استفاده از BOT_TOKEN
+        # Sort params alphabetically
+        data_check_string = "\n".join([f"{k}={params[k]}" for k in sorted(params.keys())])
         secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
-        expected_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-
-        if expected_hash != hash_received:
-            raise HTTPException(status_code=403, detail="❌ Security Violation: Invalid Signature")
+        hash_check = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
         
-        return int(data_parts['id'])
-    except Exception as e:
-        raise HTTPException(status_code=403, detail=f"❌ Security Error: {str(e)}")
-
-# --- 4. SMART API GATEWAY ---
-
-class SmartGateway:
-    async def get_key(self, provider: str) -> str:
-        pool = api_keys_pool.get(provider)
-        if not pool or not pool["keys"]:
-            raise HTTPException(status_code=503, detail=f"No keys available for {provider}")
-
-        for _ in range(len(pool["keys"])):
-            idx = pool["current_index"]
-            key = pool["keys"][idx]
-            pool["current_index"] = (idx + 1) % len(pool["keys"])
-            return key
-        
-        raise HTTPException(status_code=503, detail="All keys in pool exhausted!")
-
-gateway = SmartGateway()
-
-# --- 5. CORE ROUTES ---
-
-@app.post("/v1/chat")
-async def chat_endpoint(req: ChatRequest):
-    user_id = await verify_telegram_user(req.init_data)
-    
-    # مدیریت لیمیت کاربر
-    if user_limits.get(user_id, 100) <= 0:
-        raise HTTPException(status_code=429, detail="❌ User limit reached!")
-
-    try:
-        # تلاش اول با Avalai
-        key = await gateway.get_key("avalai")
-        # در اینجا درخواست واقعی به API ارسال می‌شود (مثال شده)
-        user_limits[user_id] -= 1
-        return {"status": "success", "data": f"AI Response from Avalai using {key}", "usage": user_limits[user_id]}
+        return hmac.compare_digest(hash_check, query_id)
     except:
-        # اگر اولی شکست خورد، سراغ GapAPI می‌رود
-        key = await gateway.get_key("gapapi")
-        user_limits[user_id] -= 1
-        return {"status": "success", "data": f"AI Response from GapAPI using {key}", "usage": user_limits[user_id]}
+        return False
 
-@app.post("/v1/image")
-async def generate_image(req: ChatRequest):
-    user_id = await verify_telegram_user(req.init_data)
-    return {"status": "success", "image_url": "https://example.com/generated.png"}
+# --- API ROTATOR & LLM LOGIC ---
+class LLMService:
+    def __init__(self):
+        self.providers = [
+            {"name": "avalai", "url": "https://api.avalai.ir/v1/chat/completions", "key": "YOUR_AVALAI_KEY"},
+            {"name": "gapapi", "url": "https://api.gapapi.ir/v1/chat/completions", "key": "YOUR_GAPAPI_KEY"}
+        ]
 
-@app.get("/v1/manhwa/{chapter_id}")
-async def get_manhwa(chapter_id: str, init_data: str = Header(...)):
-    await verify_telegram_user(init_data)
-    return {"status": "success", "pages": ["url_page_1", "url_page_2"]}
+    async def chat(self, messages: List[Dict]):
+        async with httpx.AsyncClient() as client:
+            for p in self.providers:
+                try:
+                    response = await client.post(
+                        p["url"],
+                        json={"model": "gpt-4o", "messages": messages},
+                        headers={"Authorization": f"Bearer {p['key']}"},
+                        timeout=15.0
+                    )
+                    if response.status_code == 200:
+                        return response.json()['choices'][0]['message']['content']
+                except Exception:
+                    continue
+        return "Error: All providers failed."
 
-# --- 6. ADMIN PANEL ---
+llm = LLMService()
 
-@app.get("/admin/dashboard")
-async def admin_dashboard(admin_id: int):
-    if admin_id != ADMIN_ID:
-        raise HTTPException(status_code=403, detail="🚫 Access Denied!")
-    return {
-        "system_status": admin_settings,
-        "api_pool_status": api_keys_pool,
-        "active_users_count": len(user_limits)
-    }
+# --- FASTAPI & MINI APP ---
+app = FastAPI()
 
-@app.post("/admin/set-tokens")
-async def set_tokens(admin_id: int, update: TokenUpdate):
-    if admin_id != ADMIN_ID:
-        raise HTTPException(status_code=403, detail="🚫 Access Denied!")
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <style>
+        body { font-family: sans-serif; background: #1a1a1a; color: white; margin: 0; display: flex; flex-direction: column; height: 100vh; }
+        #chat { flex: 1; overflow-y: auto; padding: 15px; }
+        .msg { margin-bottom: 10px; padding: 10px; border-radius: 8px; max-width: 80%; }
+        .user { background: #007bff; align-self: flex-end; margin-left: auto; }
+        .ai { background: #333; align-self: flex-start; }
+        #input-area { padding: 10px; background: #222; display: flex; }
+        input { flex: 1; padding: 10px; border: none; border-radius: 5px; outline: none; }
+        button { margin-left: 5px; padding: 10px; background: #007bff; border: none; color: white; border-radius: 5px; }
+        #admin-btn { background: #dc3545; display: none; }
+    </style>
+</head>
+<body>
+    <div id="chat"></div>
+    <div id="input-area">
+        <input type="text" id="msg-input" placeholder="Type a message...">
+        <button onclick="send()">Send</button>
+    </div>
+    <button id="admin-btn" onclick="openAdmin()">Admin Panel</button>
+
+    <script>
+        const tg = window.Telegram.WebApp;
+        tg.expand();
+        const initData = tg.initData;
+        const userId = tg.initDataUnsafe.user.id;
+
+        if (userId === {ADMIN_ID}) document.getElementById('admin-btn').style.display = 'block';
+
+        async function send() {
+            const input = document.getElementById('msg-input');
+            const text = input.value;
+            if (!text) return;
+            appendMsg(text, 'user');
+            input.value = '';
+            
+            const res = await fetch('/chat', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({init_data: initData, message: text})
+            });
+            const data = await res.json();
+            appendMsg(data.reply, 'ai');
+        }
+
+        function appendMsg(text, role) {
+            const div = document.createElement('div');
+            div.className = `msg ${role}`;
+            div.innerText = text;
+            document.getElementById('chat').appendChild(div);
+        }
+
+        function openAdmin() { /* Admin Logic */ }
+    </script>
+</body>
+</html>
+"""
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return HTML_TEMPLATE
+
+@app.post("/chat")
+async def chat_endpoint(request: Request):
+    data = await request.json()
+    if not verify_telegram_data(data['init_data']):
+        raise HTTPException(status_code=403, detail="Unauthorized")
     
-    if update.provider in api_keys_pool:
-        api_keys_pool[update.provider]["keys"] = update.keys
-        api_keys_pool[update.provider]["current_index"] = 0
-        return {"message": f"✅ Updated {update.provider} keys."}
-    raise HTTPException(status_code=404, detail="Provider not found")
+    user_id = data['user_id'] # Parsed from init_data
+    user_msg = data['message']
+    
+    # 1. Save to DB
+    # 2. Call LLM
+    reply = await llm.chat([{"role": "user", "content": user_msg}])
+    
+    return {"reply": reply}
 
-@app.post("/admin/set-user-limit")
-async def set_user_limit(admin_id: int, user_id: int, limit: int):
-    if admin_id != ADMIN_ID:
-        raise HTTPException(status_code=403, detail="🚫 Access Denied!")
-    user_limits[user_id] = limit
-    return {"message": f"✅ User {user_id} limit set to {limit}"}
+# --- TELEGRAM BOT ---
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [[InlineKeyboardButton("🚀 Open App", web_app=WebAppInfo(url="YOUR_RAILWAY_URL"))]]
+    if update.effective_user.id == ADMIN_ID:
+        keyboard.append([InlineKeyboardButton("⚙️ Admin Panel", web_app=WebAppInfo(url="YOUR_RAILWAY_URL"))])
+    
+    await update.message.reply_text("Welcome DEX! Select an option:", reply_markup=InlineKeyboardMarkup(keyboard))
 
-# --- 7. RUN SERVER ---
+async def main():
+    application = Application.builder().token(BOT_TOKEN).build()
+    application.add_handler(CommandHandler("start", start))
+    
+    # Run FastAPI in background or separately
+    import uvicorn
+    config = uvicorn.Config(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
+    server = uvicorn.Server(config)
+    
+    await asyncio.gather(
+        application.initialize(),
+        application.start(),
+        application.updater.start_polling(),
+        server.serve()
+    )
 
 if __name__ == "__main__":
-    import uvicorn
-    print(f"🚀 DEX Cloud Server starting on port {PORT}...")
-    uvicorn.run(app, host="0.0.0.0", port=PORT)
+    asyncio.run(main())
     
